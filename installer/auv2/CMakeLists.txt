@@ -5,6 +5,9 @@
 # licenza MIT): il .component contiene dentro di se' SosaTune.clap (lo stesso
 # plugin delle versioni VST3 e CLAP) e lo presenta a Logic come Audio Unit.
 #
+# clap-wrapper va prima modificato con clap-wrapper-mono.patch (qui accanto):
+# senza, Logic vede solo la versione stereo (niente mono, niente mono->stereo).
+#
 # Uso (lo fa la compilazione automatica su GitHub):
 #   cmake -S installer/auv2 -B build-auv2 -DCMAKE_BUILD_TYPE=Release \
 #         -DCLAP_WRAPPER_DIR=/percorso/clap-wrapper \

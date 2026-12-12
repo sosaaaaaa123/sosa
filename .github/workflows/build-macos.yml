@@ -17,7 +17,8 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-14
+    # macos-14 non e' piu' disponibile su GitHub (dicembre 2026).
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -57,9 +58,13 @@ jobs:
         run: |
           set -o pipefail
           git clone -q --depth 1 --branch v0.16.0 https://github.com/free-audio/clap-wrapper "$RUNNER_TEMP/clap-wrapper"
+          # Mono in Logic: clap-wrapper da solo offre a Logic solo lo stereo
+          # (guarda le porte attuali, non le configurazioni mono / mono->stereo
+          # del plugin). La modifica le elenca e sceglie quella giusta.
+          git -C "$RUNNER_TEMP/clap-wrapper" apply --verbose "$PWD/installer/auv2/clap-wrapper-mono.patch" 2>&1 | tee auv2-log.txt
           cmake -S installer/auv2 -B build-auv2 -DCMAKE_BUILD_TYPE=Release \
             -DCLAP_WRAPPER_DIR="$RUNNER_TEMP/clap-wrapper" \
-            -DSOSATUNE_CLAP="$PWD/target/bundled-mhbundle/SosaTune.clap" 2>&1 | tee auv2-log.txt
+            -DSOSATUNE_CLAP="$PWD/target/bundled-mhbundle/SosaTune.clap" 2>&1 | tee -a auv2-log.txt
           cmake --build build-auv2 --config Release -j 4 2>&1 | tail -40 | tee -a auv2-log.txt
           comp=$(find build-auv2 -maxdepth 3 -name "SosaTune.component" -type d | head -1)
           echo "component: $comp" | tee -a auv2-log.txt

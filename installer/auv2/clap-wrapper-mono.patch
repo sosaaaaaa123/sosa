@@ -1,0 +1,149 @@
+diff --git a/src/clap_proxy.cpp b/src/clap_proxy.cpp
+index 49c94c8..22571c5 100644
+--- a/src/clap_proxy.cpp
++++ b/src/clap_proxy.cpp
+@@ -235,6 +235,7 @@ void Plugin::connectClap(const clap_plugin_t *clap)
+   getExtension(_plugin, _ext._state, CLAP_EXT_STATE);
+   getExtension(_plugin, _ext._params, CLAP_EXT_PARAMS);
+   getExtension(_plugin, _ext._audioports, CLAP_EXT_AUDIO_PORTS);
++  getExtension(_plugin, _ext._audioportsconfig, CLAP_EXT_AUDIO_PORTS_CONFIG);
+   getExtension(_plugin, _ext._configurable_audio_ports, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS);
+   if (!_ext._configurable_audio_ports)
+     getExtension(_plugin, _ext._configurable_audio_ports, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT);
+diff --git a/src/clap_proxy.h b/src/clap_proxy.h
+index d1c9830..b7de9bd 100644
+--- a/src/clap_proxy.h
++++ b/src/clap_proxy.h
+@@ -107,6 +107,7 @@ struct ClapPluginExtensions
+   const clap_plugin_state_t *_state = nullptr;
+   const clap_plugin_params_t *_params = nullptr;
+   const clap_plugin_audio_ports_t *_audioports = nullptr;
++  const clap_plugin_audio_ports_config_t *_audioportsconfig = nullptr;
+   const clap_plugin_audio_ports_activation_t *_audio_ports_activation = nullptr;
+   const clap_plugin_configurable_audio_ports_t *_configurable_audio_ports = nullptr;
+   const clap_plugin_gui_t *_gui = nullptr;
+diff --git a/src/detail/auv2/auv2_base_classes.h b/src/detail/auv2/auv2_base_classes.h
+index 2db27a8..fc0434d 100644
+--- a/src/detail/auv2/auv2_base_classes.h
++++ b/src/detail/auv2/auv2_base_classes.h
+@@ -772,6 +772,18 @@ class WrapAsAUV2 : public ausdk::AUBase,
+   std::vector<AudioPortCache> _inputPortCache;
+   std::vector<AudioPortCache> _outputPortCache;
+ 
++  // SosaTune: layouts offered through CLAP_EXT_AUDIO_PORTS_CONFIG (mono,
++  // mono->stereo, stereo). Captured at PostConstructor; the matching one is
++  // selected in Initialize (plugin deactivated) from the AU stream formats.
++  struct PortConfigCache
++  {
++    clap_id id;
++    uint32_t mainIn;
++    uint32_t mainOut;
++  };
++  std::vector<PortConfigCache> _portConfigs;
++  void selectPortConfigForStreamFormats();
++
+   uint32_t _midi_preferred_dialect = 0;
+   uint32_t _midi_supported_dialects = 0;
+   bool _midi_wants_midi_input = false;  // takes any input
+diff --git a/src/wrapasauv2.cpp b/src/wrapasauv2.cpp
+index ca783d1..d16a986 100644
+--- a/src/wrapasauv2.cpp
++++ b/src/wrapasauv2.cpp
+@@ -198,6 +198,7 @@ OSStatus WrapAsAUV2::Initialize()
+   // CLAP does not want it, therefore the wrapper insists on being in the
+   // main thread
+   auto guarantee_mainthread = _plugin->AlwaysMainThread();
++  selectPortConfigForStreamFormats();
+   activateCLAP();
+ 
+ #if 0
+@@ -1545,9 +1546,51 @@ bool WrapAsAUV2::ValidFormat(AudioUnitScope inScope, AudioUnitElement inElement,
+     }
+     return true;
+   }
++  if (inElement == 0 && cache[0].isMain && !_portConfigs.empty())
++  {
++    for (const auto &c : _portConfigs)
++    {
++      const auto want = (inScope == kAudioUnitScope_Input) ? c.mainIn : c.mainOut;
++      if (inNewFormat.mChannelsPerFrame == want) return true;
++    }
++    return false;
++  }
+   return inNewFormat.mChannelsPerFrame == cache[inElement].channelCount;
+ }
+ 
++void WrapAsAUV2::selectPortConfigForStreamFormats()
++{
++  auto apc = _plugin ? _plugin->_ext._audioportsconfig : nullptr;
++  if (!apc || _portConfigs.empty() || _inputPortCache.empty() || _outputPortCache.empty()) return;
++  const auto ins = Input(0).GetStreamFormat().mChannelsPerFrame;
++  const auto outs = Output(0).GetStreamFormat().mChannelsPerFrame;
++  for (const auto &c : _portConfigs)
++  {
++    if (c.mainIn != ins || c.mainOut != outs) continue;
++    if (!apc->select(_plugin->_plugin, c.id))
++    {
++      LOGINFO("[clap-wrapper] audio-ports-config select({}) refused", c.id);
++      return;
++    }
++    // refresh the snapshot (legal: the plugin is deactivated here)
++    if (auto ap = _plugin->_ext._audioports)
++    {
++      for (uint32_t i = 0; i < _inputPortCache.size() && i < ap->count(_plugin->_plugin, true); ++i)
++      {
++        clap_audio_port_info inf;
++        if (ap->get(_plugin->_plugin, i, true, &inf)) _inputPortCache[i].channelCount = inf.channel_count;
++      }
++      for (uint32_t i = 0; i < _outputPortCache.size() && i < ap->count(_plugin->_plugin, false); ++i)
++      {
++        clap_audio_port_info inf;
++        if (ap->get(_plugin->_plugin, i, false, &inf)) _outputPortCache[i].channelCount = inf.channel_count;
++      }
++    }
++    LOGINFO("[clap-wrapper] audio-ports-config {} selected ({} in, {} out)", c.id, ins, outs);
++    return;
++  }
++}
++
+ OSStatus WrapAsAUV2::ChangeStreamFormat(AudioUnitScope inScope, AudioUnitElement inElement,
+                                         const AudioStreamBasicDescription &inPrevFormat,
+                                         const AudioStreamBasicDescription &inNewFormat)
+@@ -1562,6 +1605,18 @@ UInt32 WrapAsAUV2::SupportedNumChannels(const AUChannelInfo **outInfo)
+ {
+   // Built from the PostConstructor snapshot rather than a live port scan (see
+   // ValidFormat) so this is safe to call while the plugin is active.
++  if (cinfo.empty() && !_portConfigs.empty())
++  {
++    for (const auto &c : _portConfigs)
++    {
++      bool dup = false;
++      for (const auto &e : cinfo) dup |= (e.inChannels == (SInt16)c.mainIn && e.outChannels == (SInt16)c.mainOut);
++      if (dup) continue;
++      cinfo.emplace_back();
++      cinfo.back().inChannels = (SInt16)c.mainIn;
++      cinfo.back().outChannels = (SInt16)c.mainOut;
++    }
++  }
+   if (cinfo.empty() && isEffectFacade())
+   {
+     // No CLAP audio ports at all: advertise the fixed stereo in/out layout of the
+@@ -1659,6 +1714,18 @@ void WrapAsAUV2::PostConstructor()
+       */
+     }
+     LOGINFO("[clap-wrapper] PostConstructor: Ins={} Outs={}", numAudioInputs, numAudioOutputs);
++
++    if (auto apc = _plugin->_ext._audioportsconfig)
++    {
++      auto n = apc->count(pl);
++      for (uint32_t i = 0; i < n; ++i)
++      {
++        clap_audio_ports_config cfg;
++        if (!apc->get(pl, i, &cfg)) continue;
++        if (!cfg.has_main_input || !cfg.has_main_output) continue;
++        _portConfigs.push_back({cfg.id, cfg.main_input_channel_count, cfg.main_output_channel_count});
++      }
++    }
+   }
+ 
+   // A plugin can legitimately declare no audio output ports (a note effect such
