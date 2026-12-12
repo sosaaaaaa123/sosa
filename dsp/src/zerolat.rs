@@ -38,6 +38,15 @@ pub struct DelayShifter {
     /// Rapporto di velocita' della testina, cambiato con dolcezza campione per campione.
     ratio: f64,
     smoothing: f64,
+    /// Ritardo "di riposo" della testina (campioni): 3 in Low Latency, la
+    /// latenza di HQ in HQ (vedi [`DelayShifter::with_lookahead`]).
+    base: f64,
+    /// HQ: quanto la testina puo' allontanarsi dal ritardo di riposo, avanti
+    /// o indietro, prima di saltare (campioni). 0 = regole della Low Latency.
+    slack: f64,
+    /// HQ: inviluppo dei picchi della voce (per riconoscere le pause).
+    peak: f32,
+    peak_decay: f32,
 }
 
 impl DelayShifter {
@@ -47,8 +56,22 @@ impl DelayShifter {
     const HOP_S: f32 = 0.0007;
 
     pub fn new(channels: usize, sample_rate: f32, max_period: usize) -> Self {
+        Self::with_lookahead(channels, sample_rate, max_period, 0, 0.0)
+    }
+
+    /// Testina per HQ: la voce arriva subito, ma la testina legge `lookahead`
+    /// campioni nel passato e puo' spostarsi di `slack_s` secondi avanti o
+    /// indietro prima di dover saltare. In Low Latency la testina ha solo
+    /// ~1 periodo di spazio e salta di un ciclo ~5 volte al secondo: ogni
+    /// salto e' una dissolvenza tra due cicli quasi uguali, che sugli acuti
+    /// fa un piccolo "phasing". Con piu' spazio (e salti di piu' cicli) i
+    /// salti diventano molto piu' rari, e quasi tutti cadono nelle
+    /// consonanti e nelle pause, dove la testina torna al suo posto senza
+    /// che si senta.
+    pub fn with_lookahead(channels: usize, sample_rate: f32, max_period: usize, lookahead: usize, slack_s: f32) -> Self {
         let channels = channels.clamp(1, MAX_CHANNELS);
-        let len = (8 * max_period + 4096).next_power_of_two();
+        let slack = (slack_s * sample_rate).max(0.0) as f64;
+        let len = (8 * max_period + lookahead + 2 * slack as usize + 4096).next_power_of_two();
         Self {
             channels,
             sample_rate,
@@ -66,6 +89,10 @@ impl DelayShifter {
             ratio: 1.0,
             // (Raccordo provato a 1,5 ms: intonazione meno pronta, nessun vantaggio.)
             smoothing: 1.0,
+            base: (lookahead as f64).max(Self::MIN_DELAY),
+            slack,
+            peak: 0.0,
+            peak_decay: (-1.0 / sample_rate.max(1.0)).exp(),
         }
     }
 
@@ -85,6 +112,7 @@ impl DelayShifter {
         self.countdown = 1;
         self.pitch = GrainPitch { period: 0.0, ratio: 1.0, voiced: false, formant: 1.0 };
         self.ratio = 1.0;
+        self.peak = 0.0;
     }
 
     /// Rapporto di velocita' attuale della testina (= di quanto sposta la
@@ -159,17 +187,21 @@ impl DelayShifter {
             self.newest += 1;
         } else {
             self.started = true;
-            self.read = self.newest as f64 - Self::MIN_DELAY;
+            self.read = self.newest as f64 - self.base;
         }
         let index = self.newest as usize & self.mask;
         for ch in 0..self.channels {
             self.buffers[ch][index] = input.get(ch).copied().unwrap_or(0.0);
         }
+        if self.slack > 0.0 {
+            self.peak = (self.peak * self.peak_decay).max(self.buffers[0][index].abs());
+        }
 
         self.countdown -= 1;
         if self.countdown == 0 {
             self.countdown = self.hop;
-            self.pitch = pitch_at(self.newest as f64);
+            // Il punto della voce che la testina sta leggendo.
+            self.pitch = pitch_at(self.read);
         }
         let voiced = self.pitch.voiced && self.pitch.period > 1.0;
         let target = if voiced { self.pitch.ratio.clamp(0.5, 2.0) as f64 } else { 1.0 };
@@ -179,7 +211,9 @@ impl DelayShifter {
         let period = if voiced { self.pitch.period } else { 0.008 * self.sample_rate };
         let newest = self.newest as f64;
 
-        if self.fade_left == 0 {
+        if self.fade_left == 0 && self.slack > 0.0 {
+            self.move_within_window(voiced, period, ratio, newest);
+        } else if self.fade_left == 0 {
             let delay = newest - self.read;
             let fade = if voiced {
                 (period as usize).clamp(48, (0.010 * self.sample_rate) as usize)
@@ -231,6 +265,82 @@ impl DelayShifter {
             self.fade_from += ratio;
             self.fade_left -= 1;
         }
+    }
+
+    /// HQ: salti solo quando la testina esce dal suo spazio; si salta di piu'
+    /// cicli, per finire dall'altra parte dello spazio (cosi' il prossimo
+    /// salto arriva il piu' tardi possibile). Nelle consonanti e nelle pause
+    /// la testina torna al ritardo di riposo.
+    fn move_within_window(&mut self, voiced: bool, period: f32, ratio: f64, newest: f64) {
+        let delay = newest - self.read;
+        if !voiced {
+            // La testina torna al suo posto solo nelle pause (silenzio sia dove
+            // e' sia dove arriva): saltare in una consonante la ripeterebbe o
+            // ne taglierebbe un pezzo (un attacco "doppio", un clic). Nelle
+            // consonanti resta dov'e': ha ancora spazio.
+            if (delay - self.base).abs() > 0.002 * self.sample_rate as f64 {
+                let target = newest - self.base;
+                if self.quiet(self.read) && self.quiet(target) {
+                    self.start_fade(target, (0.004 * self.sample_rate) as usize);
+                }
+            }
+            return;
+        }
+        let fade = (period as usize).clamp(48, (0.010 * self.sample_rate) as usize);
+        // Durante la dissolvenza la testina continua a muoversi.
+        let drift = fade as f64 * (ratio - 1.0);
+        let (lo, hi) = (self.base - self.slack, self.base + self.slack);
+        let land = 0.7 * self.slack;
+        if delay - drift < lo {
+            // Troppo vicina al presente: indietro di qualche ciclo.
+            let want = self.base + land - delay;
+            let jump = self.best_multi_jump(period, false, want, f64::MAX);
+            self.start_fade(self.read - jump, fade);
+        } else if delay - drift > hi {
+            // Troppo indietro: avanti di qualche ciclo.
+            let want = delay - (self.base - land);
+            let limit = delay - Self::MIN_DELAY - drift.abs() - 2.0;
+            let jump = self.best_multi_jump(period, true, want, limit);
+            self.start_fade(self.read + jump, fade);
+        }
+    }
+
+    /// Pausa: nei 10 ms intorno a `pos` la voce resta 40 dB sotto i suoi picchi recenti.
+    fn quiet(&self, pos: f64) -> bool {
+        let half = (0.005 * self.sample_rate) as i64;
+        let c = pos.floor() as i64;
+        let limit = (self.peak * 0.01).max(1e-5);
+        let buf = &self.buffers[0];
+        (c - half..=c + half).all(|k| k > self.newest as i64 || buf[(k as usize) & self.mask].abs() < limit)
+    }
+
+    /// Salto di circa `want` campioni, fatto di cicli interi: il numero di
+    /// cicli piu' vicino, e intorno a quello il punto dove la forma d'onda
+    /// combacia meglio.
+    fn best_multi_jump(&self, period: f32, forward: bool, want: f64, limit: f64) -> f64 {
+        let p = period.max(1.0) as f64;
+        let mut k = (want / p).round().max(1.0);
+        while k > 1.0 && k * p * 1.15 > limit {
+            k -= 1.0;
+        }
+        let w = (period as usize).clamp(16, (0.012 * self.sample_rate) as usize);
+        let here = self.read.floor() as i64;
+        let lo = (k * p - 0.15 * p).round().max(1.0) as i64;
+        let hi = ((k * p + 0.15 * p).round()).min(limit.floor()) as i64;
+        if hi < lo {
+            return (k * p).round().min(limit).max(1.0);
+        }
+        let mut best = ((k * p).round() as i64).clamp(lo, hi);
+        let mut best_score = f32::MIN;
+        for j in lo..=hi {
+            let other = if forward { here + j } else { here - j };
+            let score = self.similarity(here, other, w);
+            if score > best_score {
+                best_score = score;
+                best = j;
+            }
+        }
+        best as f64
     }
 
     fn start_fade(&mut self, new_read: f64, len: usize) {
@@ -286,6 +396,47 @@ mod tests {
             // Il ritardo resta sotto un periodo e mezzo (+ dissolvenza).
             assert!(max_delay < 2.0 * (sr / f0) as f64, "ritardo massimo {max_delay}");
         }
+    }
+
+    #[test]
+    fn hq_head_jumps_rarely_and_stays_in_its_window() {
+        // HQ: la testina legge 64 ms nel passato con 12 ms di spazio per parte.
+        // Nota alzata del 3%: in Low Latency la testina salta di un ciclo ~7
+        // volte al secondo (ogni salto e' una dissolvenza: un filo di
+        // "phasing" sugli acuti); in HQ deve saltare al massimo ~2 volte al
+        // secondo, restando sempre nel suo spazio, e con la nota giusta.
+        let sr = 48000.0;
+        let f0 = 220.0;
+        let input = tone(sr, f0, 96000);
+        let pitch = GrainPitch { period: sr / f0, ratio: 1.03, voiced: true, formant: 1.0 };
+        let count_jumps = |z: &mut DelayShifter, lo: f64, hi: f64| {
+            let mut out = Vec::new();
+            let (mut jumps, mut last) = (0, z.delay());
+            for (i, &x) in input.iter().enumerate() {
+                let mut o = [0.0];
+                z.process(&[x], &mut o, |_| pitch);
+                out.push(o[0]);
+                let d = z.delay();
+                if i > 1 && (d - last).abs() > 20.0 {
+                    jumps += 1;
+                }
+                if i > 4800 {
+                    assert!(d >= lo && d <= hi, "ritardo {d} fuori dallo spazio ({lo}..{hi})");
+                }
+                last = d;
+            }
+            (jumps, out)
+        };
+        let mut ll = DelayShifter::new(1, sr, 800);
+        let (ll_jumps, _) = count_jumps(&mut ll, 0.0, 2.0 * (sr / f0) as f64);
+        let mut hq = DelayShifter::with_lookahead(1, sr, 800, 3072, 0.012);
+        let slack = 0.012 * sr as f64;
+        let (hq_jumps, out) = count_jumps(&mut hq, 3072.0 - slack - 300.0, 3072.0 + slack + 300.0);
+        assert!(ll_jumps >= 10, "Low Latency: {ll_jumps} salti (il confronto non vale)");
+        assert!(hq_jumps <= 4, "HQ: {hq_jumps} salti in 2 s (Low Latency {ll_jumps})");
+        let p = period_of(&out[20000..60000], 180, 240);
+        let expected = sr / (f0 * 1.03);
+        assert!((p as f32 - expected).abs() <= 1.5, "HQ: periodo {p} invece di {expected}");
     }
 
     #[test]

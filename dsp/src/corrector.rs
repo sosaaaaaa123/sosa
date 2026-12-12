@@ -200,12 +200,9 @@ pub struct PitchCorrector {
     /// Low Latency: il timbro di HQ dopo la testina (formanti al loro posto,
     /// comando Formant), vedi `timbre.rs`.
     timbre: TimbreFilter,
-    /// HQ: la voce in ingresso ritardata della latenza di HQ (un buffer per
-    /// canale, uno dopo l'altro). La testina la legge con l'intonazione gia'
-    /// analizzata anche "nel futuro" (vedi `process_frame`).
-    hq_delay: Vec<f32>,
-    hq_delay_len: usize,
-    hq_lookahead: usize,
+    /// HQ: la stessa testina, che legge la voce `hq_lookahead` campioni nel
+    /// passato (vedi `process_frame`).
+    ahead: DelayShifter,
 
     /// Ultimi campioni (mono) per il rilevatore.
     mono: Vec<f32>,
@@ -268,6 +265,8 @@ impl PitchCorrector {
     /// buco del rilevamento.
     const LEAP_CONFIRM_S: f32 = 0.015;
     const MIN_RUN_TO_HOLD_S: f32 = 0.015;
+    /// HQ: spazio della testina avanti/indietro (vedi `DelayShifter::with_lookahead`).
+    const HQ_SLACK_S: f32 = 0.012;
 
     /// Crea il correttore. Tutta la memoria viene allocata qui, mai durante
     /// l'elaborazione audio.
@@ -290,7 +289,7 @@ impl PitchCorrector {
             + hq_lookahead
             + 1)
         .next_power_of_two();
-        let hq_delay_len = (hq_lookahead + 1).next_power_of_two();
+        let ahead = DelayShifter::with_lookahead(channels, sample_rate, detector.capacity_max_period(), hq_lookahead, Self::HQ_SLACK_S);
         let frame = vec![0.0; detector.max_frame_len()];
         let hop = ((sample_rate * 0.005).round() as usize).max(32);
 
@@ -302,9 +301,7 @@ impl PitchCorrector {
             vocoder,
             zero,
             timbre: TimbreFilter::new(sample_rate, channels),
-            hq_delay: vec![0.0; hq_delay_len * channels],
-            hq_delay_len,
-            hq_lookahead,
+            ahead,
             mono: vec![0.0; mono_len],
             mono_mask: mono_len - 1,
             frame,
@@ -405,7 +402,7 @@ impl PitchCorrector {
         self.vocoder.reset();
         self.zero.reset();
         self.timbre.reset();
-        self.hq_delay.fill(0.0);
+        self.ahead.reset();
         self.mono.fill(0.0);
         self.countdown = self.hop;
         self.position = 0;
@@ -510,27 +507,17 @@ impl PitchCorrector {
         };
         if self.hq {
             // HQ: la stessa testina nel tempo della Low Latency (il suono piu'
-            // naturale: niente phase vocoder, niente "phasey"), ma la voce le
-            // arriva ritardata della latenza di HQ. Cosi' l'intonazione del
-            // punto che si sta suonando e' gia' stata analizzata con calma,
-            // anche con quello che viene dopo: nota giusta subito
-            // sull'attacco, nessun ritardo dell'analisi da inseguire, misura
-            // ciclo per ciclo centrata invece che proiettata.
-            let len = self.hq_delay_len;
-            let mask = len - 1;
-            let write = self.position as usize & mask;
-            let read = (self.position as usize + len - self.hq_lookahead) & mask;
-            let mut delayed = [0.0f32; MAX_CHANNELS];
-            for ch in 0..channels {
-                self.hq_delay[ch * len + write] = input[ch];
-                delayed[ch] = self.hq_delay[ch * len + read];
-            }
-            // Il punto della voce che la testina sta leggendo (la testina sta
-            // qualche campione dietro al suo "presente").
-            let playing = newest as f64 - self.hq_lookahead as f64 - self.zero.delay();
-            self.zero.process(&delayed[..channels], &mut output[..channels], |_| pitch_between(playing, playing));
-            let mono_in = delayed[..channels].iter().sum::<f32>() / channels as f32;
-            let ratio = self.zero.current_ratio() as f32;
+            // naturale: niente phase vocoder), ma che legge la voce 64 ms nel
+            // passato. Cosi' l'intonazione del punto che si sta suonando e'
+            // gia' stata analizzata con calma, anche con quello che viene
+            // dopo: nota giusta subito sull'attacco, nessun ritardo
+            // dell'analisi da inseguire, misura ciclo per ciclo centrata
+            // invece che proiettata. E la testina ha spazio: salta molto meno.
+            self.ahead.process(&input[..channels], &mut output[..channels], |read| pitch_between(read, read));
+            let playing = newest as f64 - self.ahead.delay();
+            let at = (playing.round().max(0.0) as usize) & mono_mask;
+            let mono_in = mono[at];
+            let ratio = self.ahead.current_ratio() as f32;
             let (period, voiced) = lookup(history, playing, edge).map_or((latest_period, false), |(g, _)| (g.period, g.voiced));
             self.timbre.process(mono_in, &mut output[..channels], ratio, formant, period, voiced);
         } else {
@@ -1399,9 +1386,9 @@ mod tests {
     #[test]
     fn hq_is_transparent_and_corrects_the_attack_from_the_first_cycle() {
         // HQ usa la testina nel tempo della Low Latency (suono naturale, niente
-        // phase vocoder) ma con la voce ritardata della sua latenza: senza
-        // correzione esce identica (solo spostata della latenza dichiarata +
-        // i 3 campioni dell'interpolazione), e una nota crescente che parte
+        // phase vocoder) che legge la voce 64 ms nel passato: senza
+        // correzione esce identica (solo spostata della latenza dichiarata),
+        // e una nota crescente che parte
         // dopo il silenzio e' gia' corretta fin dai primi cicli, perche'
         // l'analisi ha gia' visto quello che viene dopo.
         let sr = 48000.0;
@@ -1414,7 +1401,7 @@ mod tests {
         corrector.set_quality(true);
         let latency = corrector.latency();
         let out = process_mono(&mut corrector, &input, &CorrectionSettings { amount: 0.0, ..Default::default() });
-        let worst = (latency + 4800..n).map(|i| (out[i] - input[i - latency - 3]).abs()).fold(0.0f32, f32::max);
+        let worst = (latency + 4800..n).map(|i| (out[i] - input[i - latency]).abs()).fold(0.0f32, f32::max);
         assert!(worst < 1e-4, "HQ senza correzione diverso dall'ingresso di {worst}");
 
         let settings = CorrectionSettings { notes: scale_notes(0, ScaleKind::Major), retune_ms: 0.0, ..Default::default() };
