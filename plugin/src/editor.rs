@@ -1197,7 +1197,7 @@ fn header(ui: &Ui, painter: &Painter, g: Geo, params: &SosaTuneParams, setter: &
         set_param(setter, &params.quality, QualityChoice::LowLatency);
     }
     if choice_button(ui, painter, g, MODE_HQ, "hq", "HQ", quality == QualityChoice::Hq,
-        "Qualità alta: phase vocoder con finestra adattata alla voce e timbro (formanti) preservato, il suono più pulito e l'intonazione più precisa. Latenza 64 ms, compensata dal DAW: ideale per il mix.") {
+        "Qualità alta: lo stesso motore naturale della Low Latency, ma con 64 ms di anticipo per analizzare la voce con calma (nota giusta subito sull'attacco, intonazione più precisa) e timbro preservato. Latenza 64 ms, compensata dal DAW: ideale per il mix.") {
         set_param(setter, &params.quality, QualityChoice::Hq);
     }
     let style = params.style.value();

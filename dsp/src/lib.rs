@@ -15,7 +15,7 @@
 //!        │    [corrector]  "di quanto devo spostarla, e con che velocita'?" → rapporto di pitch
 //!        │        │
 //!        ▼        ▼
-//!     [vocoder] HQ: phase vocoder, sposta l'intonazione mantenendo il timbro (le formanti)
+//!     [vocoder] phase vocoder (non piu' usato per l'audio: HQ ora usa zerolat con anticipo)
 //!     [zerolat] Low Latency: testina a latenza zero per registrare, con
 //!     [timbre]  il timbro di HQ rimesso dopo la testina (formanti, Formant)
 //!        │

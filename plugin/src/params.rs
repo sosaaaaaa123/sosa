@@ -460,7 +460,7 @@ impl SosaTuneParams {
                 .with_unit(" Hz")
                 .with_step_size(0.1)
                 .with_value_to_string(formatters::v2s_f32_rounded(1)),
-            // HQ (phase vocoder) e' il suono migliore: e' la scelta iniziale.
+            // HQ (intonazione piu' precisa, latenza compensata dal DAW) e' la scelta iniziale.
             quality: EnumParam::new("Mode", pick(saved, "quality", QualityChoice::Hq)),
             style: EnumParam::new("Style", pick(saved, "style", StyleChoice::Modern)),
             custom: CustomNotes::with_defaults(saved),

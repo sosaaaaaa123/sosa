@@ -1,5 +1,5 @@
 //! Il correttore: unisce rilevamento (YIN), scelta della nota (scale) e
-//! spostamento dell'intonazione (phase vocoder). E' il "cervello" del plugin.
+//! spostamento dell'intonazione (testina nel tempo + timbro). E' il "cervello" del plugin.
 
 use crate::timbre::TimbreFilter;
 use crate::scale::{hz_to_note, NoteSnapper, VoiceType, HIGHEST_HZ};
@@ -190,7 +190,8 @@ pub struct PitchCorrector {
     voice: VoiceType,
 
     detector: YinDetector,
-    /// HQ: phase vocoder con finestra che segue la voce (vedi [`crate::vocoder`]).
+    /// Phase vocoder: non sposta piu' l'audio (in HQ suonava peggio della
+    /// testina nel tempo, con artefatti); da' la latenza di HQ (64 ms).
     vocoder: PhaseVocoder,
     /// Low Latency: testina a latenza zero (vedi [`crate::zerolat`]).
     /// Entrambi pronti: cambiare modalita' durante la riproduzione non
@@ -199,6 +200,12 @@ pub struct PitchCorrector {
     /// Low Latency: il timbro di HQ dopo la testina (formanti al loro posto,
     /// comando Formant), vedi `timbre.rs`.
     timbre: TimbreFilter,
+    /// HQ: la voce in ingresso ritardata della latenza di HQ (un buffer per
+    /// canale, uno dopo l'altro). La testina la legge con l'intonazione gia'
+    /// analizzata anche "nel futuro" (vedi `process_frame`).
+    hq_delay: Vec<f32>,
+    hq_delay_len: usize,
+    hq_lookahead: usize,
 
     /// Ultimi campioni (mono) per il rilevatore.
     mono: Vec<f32>,
@@ -207,7 +214,7 @@ pub struct PitchCorrector {
 
     /// Ogni quanti campioni rifare l'analisi (circa 5 ms).
     hop: usize,
-    /// Modalita' HQ (motore phase vocoder).
+    /// Modalita' HQ (testina nel tempo con 64 ms di anticipo).
     hq: bool,
     /// Analisi consecutive per confermare un salto / per "tenere" una nota
     /// (corrispondono sempre a ~15 ms, qualunque sia `hop`).
@@ -276,10 +283,14 @@ impl PitchCorrector {
         let zero = DelayShifter::new(channels, sample_rate, detector.capacity_max_period());
         // Il buffer serve anche alla misura "ciclo per ciclo" dei frame, che
         // guarda fino a ~3 periodi indietro rispetto all'ultimo campione.
+        // In HQ la misura avviene ~latenza campioni nel passato: anche quella va coperta.
+        let hq_lookahead = vocoder.latency();
         let mono_len = (detector.max_frame_len()
             + 4 * detector.capacity_max_period()
+            + hq_lookahead
             + 1)
         .next_power_of_two();
+        let hq_delay_len = (hq_lookahead + 1).next_power_of_two();
         let frame = vec![0.0; detector.max_frame_len()];
         let hop = ((sample_rate * 0.005).round() as usize).max(32);
 
@@ -291,6 +302,9 @@ impl PitchCorrector {
             vocoder,
             zero,
             timbre: TimbreFilter::new(sample_rate, channels),
+            hq_delay: vec![0.0; hq_delay_len * channels],
+            hq_delay_len,
+            hq_lookahead,
             mono: vec![0.0; mono_len],
             mono_mask: mono_len - 1,
             frame,
@@ -339,9 +353,9 @@ impl PitchCorrector {
     /// Modalita' di qualita':
     /// - `false` = **Low Latency**: latenza zero (vedi [`crate::zerolat`]),
     ///   per registrare con il plugin acceso senza ritardi;
-    /// - `true` = **HQ**: phase vocoder con finestra che segue la voce (lunga
-    ///   per le voci maschili, corta per quelle femminili), solo le armoniche
-    ///   vengono spostate, timbro preservato. Latenza 64 ms, compensata dal DAW.
+    /// - `true` = **HQ**: la stessa testina nel tempo, ma con la voce ritardata
+    ///   di 64 ms: l'intonazione di ogni punto e' gia' analizzata, anche con
+    ///   quello che viene dopo. Latenza 64 ms, compensata dal DAW.
     ///
     /// Cambia la latenza. Non alloca memoria.
     pub fn set_quality(&mut self, hq: bool) {
@@ -391,6 +405,7 @@ impl PitchCorrector {
         self.vocoder.reset();
         self.zero.reset();
         self.timbre.reset();
+        self.hq_delay.fill(0.0);
         self.mono.fill(0.0);
         self.countdown = self.hop;
         self.position = 0;
@@ -494,7 +509,30 @@ impl PitchCorrector {
             GrainPitch { formant, ..g }
         };
         if self.hq {
-            self.vocoder.process(&input[..channels], &mut output[..channels], |t| pitch_between(t, t));
+            // HQ: la stessa testina nel tempo della Low Latency (il suono piu'
+            // naturale: niente phase vocoder, niente "phasey"), ma la voce le
+            // arriva ritardata della latenza di HQ. Cosi' l'intonazione del
+            // punto che si sta suonando e' gia' stata analizzata con calma,
+            // anche con quello che viene dopo: nota giusta subito
+            // sull'attacco, nessun ritardo dell'analisi da inseguire, misura
+            // ciclo per ciclo centrata invece che proiettata.
+            let len = self.hq_delay_len;
+            let mask = len - 1;
+            let write = self.position as usize & mask;
+            let read = (self.position as usize + len - self.hq_lookahead) & mask;
+            let mut delayed = [0.0f32; MAX_CHANNELS];
+            for ch in 0..channels {
+                self.hq_delay[ch * len + write] = input[ch];
+                delayed[ch] = self.hq_delay[ch * len + read];
+            }
+            // Il punto della voce che la testina sta leggendo (la testina sta
+            // qualche campione dietro al suo "presente").
+            let playing = newest as f64 - self.hq_lookahead as f64 - self.zero.delay();
+            self.zero.process(&delayed[..channels], &mut output[..channels], |_| pitch_between(playing, playing));
+            let mono_in = delayed[..channels].iter().sum::<f32>() / channels as f32;
+            let ratio = self.zero.current_ratio() as f32;
+            let (period, voiced) = lookup(history, playing, edge).map_or((latest_period, false), |(g, _)| (g.period, g.voiced));
+            self.timbre.process(mono_in, &mut output[..channels], ratio, formant, period, voiced);
         } else {
             // Latenza zero: l'audio non aspetta l'analisi del punto esatto.
             // Si usa l'ultima analisi disponibile, e la misura ciclo per ciclo
@@ -1359,6 +1397,50 @@ mod tests {
     }
 
     #[test]
+    fn hq_is_transparent_and_corrects_the_attack_from_the_first_cycle() {
+        // HQ usa la testina nel tempo della Low Latency (suono naturale, niente
+        // phase vocoder) ma con la voce ritardata della sua latenza: senza
+        // correzione esce identica (solo spostata della latenza dichiarata +
+        // i 3 campioni dell'interpolazione), e una nota crescente che parte
+        // dopo il silenzio e' gia' corretta fin dai primi cicli, perche'
+        // l'analisi ha gia' visto quello che viene dopo.
+        let sr = 48000.0;
+        let n = 48000;
+        let freq: Vec<f32> = (0..n)
+            .map(|i| note_to_hz(57.3) * 2f32.powf(0.4 / 12.0 * (std::f32::consts::TAU * 5.5 * i as f32 / sr).sin()))
+            .collect();
+        let input = synth::sing_curve(&freq, &vec![1.0; n], sr);
+        let mut corrector = PitchCorrector::new(sr, 1);
+        corrector.set_quality(true);
+        let latency = corrector.latency();
+        let out = process_mono(&mut corrector, &input, &CorrectionSettings { amount: 0.0, ..Default::default() });
+        let worst = (latency + 4800..n).map(|i| (out[i] - input[i - latency - 3]).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "HQ senza correzione diverso dall'ingresso di {worst}");
+
+        let settings = CorrectionSettings { notes: scale_notes(0, ScaleKind::Major), retune_ms: 0.0, ..Default::default() };
+        let onset = 9600;
+        let mut input = vec![0.0f32; onset];
+        let mut vowel = synth::steady_vowel(note_to_hz(57.6), sr, 24000);
+        for (i, x) in vowel.iter_mut().take(96).enumerate() {
+            *x *= i as f32 / 96.0;
+        }
+        input.extend(vowel);
+        input.extend(vec![0.0f32; latency]);
+        let mut corrector = PitchCorrector::new(sr, 1);
+        corrector.set_quality(true);
+        let out = process_mono(&mut corrector, &input, &settings);
+        // Dagli 8 ai 20 ms dopo l'attacco (Low Latency ci arriva solo dopo
+        // tre cicli, ~18 ms; i primi ~5 ms dell'attacco passano intatti, come
+        // le consonanti).
+        let from = onset + latency + 384;
+        let segment = &out[from..from + 560];
+        let target = sr / note_to_hz(57.0);
+        let period = period_between(segment, (target * 0.9) as usize, (target * 1.1) as usize);
+        let cents = 1200.0 * (target / period).log2();
+        assert!(cents.abs() < 8.0, "HQ: attacco a {cents:.1} centesimi dal La (doveva essere gia' corretto)");
+    }
+
+    #[test]
     fn corrects_sharp_note_to_scale() {
         let sr = 48000.0;
         let settings = CorrectionSettings {
@@ -1438,7 +1520,7 @@ mod tests {
             c.set_quality(false);
             assert_eq!(c.latency(), 0, "Low Latency: nessun ritardo");
             c.set_quality(true);
-            // HQ: 64 ms (la finestra piu' lunga del phase vocoder), uguale per tutte le voci.
+            // HQ: 64 ms di "sguardo in avanti", uguale per tutte le voci.
             assert_eq!(c.latency(), 3072);
         }
     }
